@@ -106,6 +106,7 @@ def snapshot(path):
         tables = [r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT IN ('settings','sqlite_sequence')")]
         result = {name: con.execute('SELECT * FROM "' + name + '" ORDER BY rowid').fetchall() for name in tables}
         result['settings'] = con.execute("SELECT * FROM settings WHERE key NOT IN ('app_last_version','backup_last_auto') ORDER BY key").fetchall()
+        result['user_version'] = con.execute('PRAGMA user_version').fetchone()[0]
         return result
 
 
@@ -133,7 +134,7 @@ def uninstall(folder, env):
     raise AssertionError('Uninstall did not finish removing program files')
 
 
-def verify_package_update(exe, env, previous_version, original_database, expected):
+def verify_package_update(exe, env, previous_version, original_database, before_upgrade, after_upgrade):
     """Run the exact portable release with an independent, previous-version profile."""
     from director_control import __version__
     from director_control.package_update import (Package, activate_package, launch_ready, pending_notes,
@@ -185,11 +186,11 @@ def verify_package_update(exe, env, previous_version, original_database, expecte
     assert process is not None
     process, hwnd = wait_for_window(process, update_env)
     close_app(process, hwnd)
-    assert snapshot(database) == expected
+    assert snapshot(database) == after_upgrade
     with closing(sqlite3.connect(database)) as con:
         assert con.execute("SELECT value FROM settings WHERE key='app_last_version'").fetchone()[0] == __version__
     backups = list((profile / 'backups').glob('before-update-*.db'))
-    assert len(backups) == 1 and snapshot(backups[0]) == expected
+    assert len(backups) == 1 and snapshot(backups[0]) == before_upgrade
     # Uninstall must clean the package while preserving unrelated user additions.
     personal = target.parent / '_internal' / 'personal-note.txt'
     personal.write_bytes(b'not package-owned')
@@ -199,6 +200,7 @@ def verify_package_update(exe, env, previous_version, original_database, expecte
 def main(previous_root, output, upgrade_source, previous_installer=None):
     from keyring.backends.Windows import WinVaultKeyring
     from director_control import __version__
+    from director_control.database_guard import SCHEMA_VERSION
     from director_control.storage import default_data_dir
     previous_version = tomllib.loads((previous_root / 'pyproject.toml').read_text(encoding='utf-8'))['project']['version']
     previous_commit = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=previous_root, text=True).strip()
@@ -245,9 +247,15 @@ s.set_setting('mail_auto','0')
 s.set_setting('backup_auto','0')
 s.set_setting('app_auto_updates','0')
 s.set_setting('ui_calendar_view','month')
+if hasattr(s, 'set_vacation'):
+    s.set_vacation('2026-10-29', '2026-10-30')
 """
             subprocess.run([sys.executable, '-c', seed], cwd=previous_root, env=env, check=True, timeout=30)
             expected = snapshot(database)
+            migrated = dict(expected)
+            if expected['user_version'] < 5:
+                migrated['day_vacations'] = []
+            migrated['user_version'] = SCHEMA_VERSION
             setup(old_setup, install, env)
             expected_files = program_files(ROOT / 'dist/DirectorCalendar')
             old_files = program_files(install)
@@ -296,7 +304,7 @@ s.set_setting('ui_calendar_view','month')
                 assert process.poll() is None
             finally:
                 close_app(process, hwnd)
-            assert snapshot(database) == expected
+            assert snapshot(database) == migrated
             backups = list(database.parent.glob('backups/before-update-*.db'))
             assert len(backups) == 1 and snapshot(backups[0]) == expected
             with closing(sqlite3.connect(database)) as con:
@@ -308,7 +316,7 @@ s.set_setting('ui_calendar_view','month')
             process, hwnd = open_app(exe, env, temp)
             close_app(process, hwnd)
             assert len(list(database.parent.glob('backups/before-update-*.db'))) == 1
-            assert snapshot(database) == expected
+            assert snapshot(database) == migrated
             setup(old_setup, install, env, success=False)  # Explicit downgrade rejected.
             # Exercise bundled Qt, iCalendar, tzdata, CA store, Vault and backup/restore.
             checked = temp / 'bundle-check.json'
@@ -319,20 +327,20 @@ s.set_setting('ui_calendar_view','month')
             check = json.loads(checked.read_text(encoding='utf-8'))
             assert check['ok'] and check['frozen'] and check['version'] == __version__
             assert Path(check['shortcut_target']).samefile(exe)
-            personal = verify_package_update(exe, env, previous_version, backups[0], expected)
+            personal = verify_package_update(exe, env, previous_version, backups[0], expected, migrated)
             sentinels[personal.relative_to(install).as_posix()] = hashlib.sha256(personal.read_bytes()).hexdigest()
             cache_marker = install / '.director-updates' / '.owner'
             sentinels[cache_marker.relative_to(install).as_posix()] = hashlib.sha256(cache_marker.read_bytes()).hexdigest()
             # Uninstall must retain DB/backups/settings/Vault. Then a clean reinstall reuses them.
             uninstall(install, env)
             assert program_files(install) == sentinels
-            assert database.is_file() and snapshot(database) == expected and backups[0].is_file()
+            assert database.is_file() and snapshot(database) == migrated and backups[0].is_file()
             assert vault.get_password('DirectorControl.CalDAV', key) == 'synthetic-credential'
             setup(new_setup, install, env)
             assert_installed_content(install, expected_files, sentinels)
             process, hwnd = open_app(exe, env, temp)
             close_app(process, hwnd)
-            assert snapshot(database) == expected
+            assert snapshot(database) == migrated
             uninstall(install, env)
             assert program_files(install) == sentinels
             report.update(check, portable_update_verified=True, source_to_exe=True, old_to_new=True, reinstall=True, uninstall_preserves_data=True,
