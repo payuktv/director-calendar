@@ -61,6 +61,25 @@ def test_period_switch_and_independence_from_calendar_search_and_layers(window):
     assert a.anchor == date(2026, 10, 21)
 
 
+def test_analytics_marks_vacation_and_keeps_recorded_work_visible(window):
+    a, store = window.analytics_page, window.store
+    eid = event(window, status='done')
+    store.freeze_day(DAY)
+    store.set_vacation(DAY, DAY)
+    window.reload()
+
+    assert a.cards['completion'].value.text() == '—'
+    assert a.cards['unplanned'].value.text() == '—'
+    assert 'Дней отпуска: 1' in a.quality.text() and 'Факт в отпуске:' in a.quality.text()
+    assert a.day_table.item(0, 0).text() == '19.10\nОтпуск'
+    assert a.day_table.item(0, 4).text() == '—'
+    a.show_day(date.fromisoformat(DAY))
+    assert 'Отпуск' in a.events_note.text()
+    assert [row.event.id for row in a.event_rows] == [eid]
+    assert a.event_rows[0].actual_seconds == 3600
+    assert 'Отпуск исключён' in a.event_table.item(0, 0).toolTip()
+
+
 def test_missing_card_opens_real_editor_and_saved_fact_updates_analytics(window):
     a = window.analytics_page
     eid = event(window, status='partial')

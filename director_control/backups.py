@@ -16,7 +16,7 @@ from . import database_guard as guard
 from .settings_validation import validate_settings
 from .record_validation import validate_records
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = guard.SCHEMA_VERSION
 BACKUP_DEFAULTS = {'backup_folder': '', 'backup_auto': '1', 'backup_keep': '30'}
 
 
@@ -50,6 +50,8 @@ def validate_database(path):
                 required.add('calendar_events')
             if version >= 4:
                 required |= {'baseline_rules', 'calendar_syncs'}
+            if version >= 5:
+                required.add('day_vacations')
             if not required <= tables:
                 raise ValueError(tr('Это не резервная копия Director Calendar: отсутствуют таблицы приложения.'))
             if con.execute('PRAGMA quick_check(1)').fetchall() != [('ok',)] or con.execute('PRAGMA foreign_key_check').fetchone():

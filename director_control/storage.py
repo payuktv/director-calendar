@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Iterator
 from zoneinfo import ZoneInfo
 
+from .database_guard import SCHEMA_VERSION, TABLE_SQL
 from .i18n import tr
 from .provenance import work_origin
 from .event_status import STATUSES, FAILED_STATUSES, fill_completed_actual
@@ -33,6 +34,7 @@ DEFAULT_CATEGORIES = [
 
 
 _BUILTIN_CATEGORY_NAMES = {name for name, _, _ in DEFAULT_CATEGORIES} | {"Весь день (Mail.ru)"}
+MAX_VACATION_DAYS = 3660
 
 
 def category_label(name, *, language=None):
@@ -129,7 +131,7 @@ class Store:
 
     def _initialize(self) -> None:
         with self._connect() as con:
-            if con.execute("PRAGMA user_version").fetchone()[0] > 4:
+            if con.execute("PRAGMA user_version").fetchone()[0] > SCHEMA_VERSION:
                 raise ValueError(tr("База создана более новой версией программы. Обнови приложение."))
             con.executescript("""
                 CREATE TABLE IF NOT EXISTS categories (
@@ -191,34 +193,45 @@ class Store:
             con.execute("INSERT OR IGNORE INTO settings VALUES ('tolerance_minutes', '10')")
 
         copied = self._migrate_local_events()
-        self._migrate_reliability(copied)
+        self._migrate_schema(copied)
 
-    def _migrate_reliability(self, copied):
+    def _migrate_schema(self, copied):
         with self._connect() as con:
             version = con.execute('PRAGMA user_version').fetchone()[0]
-        if version == 4:
-            return
-        with self._connect() as con:
+            if version == SCHEMA_VERSION:
+                return
             has_data = con.execute('SELECT 1 FROM events LIMIT 1').fetchone() is not None
         if (version > 0 or has_data) and not copied:
             self.backup()
         with self._connect() as con:
             con.execute('BEGIN IMMEDIATE')
-            con.execute('''CREATE TABLE IF NOT EXISTS baseline_rules (
-                event_id INTEGER PRIMARY KEY REFERENCES events(id) ON DELETE CASCADE,
-                category TEXT NOT NULL, track INTEGER NOT NULL CHECK(track IN (0,1)),
-                tolerance_minutes INTEGER NOT NULL)''')
-            con.execute('''CREATE TABLE IF NOT EXISTS calendar_syncs (
-                id INTEGER PRIMARY KEY AUTOINCREMENT, calendar_key TEXT NOT NULL,
-                start TEXT NOT NULL, end TEXT NOT NULL, status TEXT NOT NULL, finished_at TEXT NOT NULL)''')
-            if 'revision' not in {row['name'] for row in con.execute('PRAGMA table_info(events)')}:
-                con.execute('ALTER TABLE events ADD COLUMN revision INTEGER NOT NULL DEFAULT 0')
-            tolerance = int(con.execute("SELECT value FROM settings WHERE key='tolerance_minutes'").fetchone()[0])
-            con.execute('''INSERT OR IGNORE INTO baseline_rules SELECT e.id,e.category,c.track,? FROM events e
-                JOIN categories c ON c.name=e.category WHERE e.baseline_start IS NOT NULL''', (tolerance,))
+            version = con.execute('PRAGMA user_version').fetchone()[0]
+            if version == SCHEMA_VERSION:
+                return
+            if version > SCHEMA_VERSION:
+                raise ValueError(tr("База создана более новой версией программы. Обнови приложение."))
+            if version < 4:
+                self._migrate_baseline_rules(con)
+            if version < 5:
+                con.execute(TABLE_SQL['day_vacations'].replace('CREATE TABLE ', 'CREATE TABLE IF NOT EXISTS ', 1))
             if con.execute('PRAGMA foreign_key_check').fetchall():
                 raise ValueError(tr('Не удалось обновить формат базы: нарушены связи записей.'))
-            con.execute('PRAGMA user_version=4')
+            con.execute(f'PRAGMA user_version={SCHEMA_VERSION}')
+
+    @staticmethod
+    def _migrate_baseline_rules(con):
+        con.execute('''CREATE TABLE IF NOT EXISTS baseline_rules (
+            event_id INTEGER PRIMARY KEY REFERENCES events(id) ON DELETE CASCADE,
+            category TEXT NOT NULL, track INTEGER NOT NULL CHECK(track IN (0,1)),
+            tolerance_minutes INTEGER NOT NULL)''')
+        con.execute('''CREATE TABLE IF NOT EXISTS calendar_syncs (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, calendar_key TEXT NOT NULL,
+            start TEXT NOT NULL, end TEXT NOT NULL, status TEXT NOT NULL, finished_at TEXT NOT NULL)''')
+        if 'revision' not in {row['name'] for row in con.execute('PRAGMA table_info(events)')}:
+            con.execute('ALTER TABLE events ADD COLUMN revision INTEGER NOT NULL DEFAULT 0')
+        tolerance = int(con.execute("SELECT value FROM settings WHERE key='tolerance_minutes'").fetchone()[0])
+        con.execute('''INSERT OR IGNORE INTO baseline_rules SELECT e.id,e.category,c.track,? FROM events e
+            JOIN categories c ON c.name=e.category WHERE e.baseline_start IS NOT NULL''', (tolerance,))
 
     def _migrate_local_events(self):
         with self._connect() as con:
@@ -447,6 +460,8 @@ class Store:
         day = date.fromisoformat(day).isoformat()
         with self._connect() as con:
             con.execute('BEGIN IMMEDIATE')
+            if con.execute('SELECT 1 FROM day_vacations WHERE day=?', (day,)).fetchone():
+                raise ValueError(tr('На этот день отмечен отпуск. Сними отметку, чтобы зафиксировать план.'))
             if con.execute("SELECT 1 FROM day_freezes WHERE day=?", (day,)).fetchone():
                 raise ValueError(tr("Первоначальный план на эту дату уже зафиксирован"))
             con.execute("INSERT INTO day_freezes VALUES (?, ?)", (day, now_iso()))
@@ -472,6 +487,44 @@ class Store:
         with self._connect() as con:
             return {row['day'] for row in con.execute(
                 'SELECT day FROM day_freezes WHERE day>=? AND day<?', (start, end))}
+
+    def set_vacation(self, start: str, end: str, active: bool = True) -> int:
+        """Mark or clear an inclusive range. Preserve all events and plan snapshots."""
+        try:
+            first, last = date.fromisoformat(start), date.fromisoformat(end)
+        except (TypeError, ValueError):
+            raise ValueError(tr('Укажи корректные даты отпуска.')) from None
+        if last < first:
+            raise ValueError(tr('Последний день отпуска не может быть раньше первого.'))
+        day_count = (last - first).days + 1
+        if day_count > MAX_VACATION_DAYS:
+            raise ValueError(tr('За один раз можно изменить отметку об отпуске не более чем для {0} дней.')
+                             .format(MAX_VACATION_DAYS))
+        with self._connect() as con:
+            con.execute('BEGIN IMMEDIATE')
+            if active:
+                dates = (((first + timedelta(days=offset)).isoformat(),) for offset in range(day_count))
+                changed = con.executemany('INSERT INTO day_vacations(day) VALUES (?) ON CONFLICT(day) DO NOTHING',
+                                          dates).rowcount
+            else:
+                changed = con.execute('DELETE FROM day_vacations WHERE day BETWEEN ? AND ?',
+                                      (first.isoformat(), last.isoformat())).rowcount
+            if changed:
+                action = 'Отпуск отмечен' if active else 'Отметка об отпуске снята'
+                self._audit(con, None, 'Отпуск', action, {
+                    'vacation_start': first.isoformat(), 'vacation_end': last.isoformat(), 'vacation_days': changed,
+                })
+            return changed
+
+    def is_vacation(self, day: str) -> bool:
+        with self._connect() as con:
+            return con.execute('SELECT 1 FROM day_vacations WHERE day=?', (day,)).fetchone() is not None
+
+    def vacation_days_between(self, start: str, end: str) -> set[str]:
+        """Read vacation dates in [start, end), using the same bounds as the calendar."""
+        with self._connect() as con:
+            return {row['day'] for row in con.execute(
+                'SELECT day FROM day_vacations WHERE day>=? AND day<?', (start, end))}
 
     def baseline_rules(self):
         with self._connect() as con:
@@ -528,18 +581,20 @@ class Store:
         with self._connect() as con:
             con.execute('BEGIN')
             frozen = {r['day'] for r in con.execute('SELECT day FROM day_freezes')}
+            vacation = con.execute('SELECT 1 FROM day_vacations WHERE day=?', (day,)).fetchone() is not None
             rows = con.execute("""
                 SELECT e.*, c.track, coalesce(b.track,c.track) AS baseline_track FROM events e
                 JOIN categories c ON e.category=c.name LEFT JOIN baseline_rules b ON b.event_id=e.id
                 WHERE e.source IN ('caldav','local') AND ((e.current_start<? AND e.current_end>?) OR (e.baseline_start<? AND e.baseline_end>?) OR (e.actual_start<? AND e.actual_end>?))
             """, (end, start, end, start, end, start)).fetchall()
-        planned = [r for r in rows if r["baseline_start"] and r["baseline_start"][:10] == day and r["baseline_track"]]
-        uncontrolled = [r for r in rows if not r['baseline_track']]
-        origins = [work_origin(self._as_event(r), frozen) for r in rows if r['baseline_track']]
+        counted = [] if vacation else rows
+        planned = [r for r in counted if r["baseline_start"] and r["baseline_start"][:10] == day and r["baseline_track"]]
+        uncontrolled = [r for r in counted if not r['baseline_track']]
+        origins = [work_origin(self._as_event(r), frozen) for r in counted if r['baseline_track']]
         unscheduled = origins.count('unplanned')
         done = sum(r["status"] == "done" for r in planned)
         return {
-            "total": len(rows), "planned": len(planned), "done": done,
+            "total": len(rows), "planned": len(planned), "done": done, "vacation": vacation,
             "partial": sum(r["status"] == "partial" for r in planned),
             "cancelled": sum(r["status"] == "cancelled" for r in planned),
             "failed": sum(r["status"] in FAILED_STATUSES for r in planned),
@@ -555,11 +610,12 @@ class Store:
         totals: dict[str, list[int]] = {}
         metadata = self.calendar_info()
         rules = self.baseline_rules()
+        vacation = self.is_vacation(day)
         start = f"{day}T00:00:00"
         end = (date.fromisoformat(day) + timedelta(days=1)).isoformat() + "T00:00:00"
         for ev in self.daily_events(day):
             totals.setdefault(ev.category, [0, 0])
-            if ev.baseline_start and not metadata.get(ev.id, {}).get("baseline_all_day"):
+            if not vacation and ev.baseline_start and not metadata.get(ev.id, {}).get("baseline_all_day"):
                 category = rules.get(ev.id, {}).get('category', ev.category)
                 totals.setdefault(category, [0, 0])[0] += max(0, minutes_between(max(start, ev.baseline_start), min(end, ev.baseline_end)))
             if ev.actual_start and ev.status in {"done", "partial"}:
@@ -584,10 +640,12 @@ class Store:
             rules = {r['event_id']: dict(r) for r in con.execute('SELECT * FROM baseline_rules')}
             metadata = {r['event_id']: dict(r) for r in con.execute('SELECT * FROM calendar_events')}
             frozen = {r['day'] for r in con.execute('SELECT day FROM day_freezes')}
+            vacation = {r['day'] for r in con.execute('SELECT day FROM day_vacations')}
             syncs = [dict(r) for r in con.execute('SELECT * FROM calendar_syncs')]
             settings = dict(con.execute('SELECT key,value FROM settings'))
         key = CalendarConfig(settings['mail_url'], settings.get('mail_login', '')).calendar_key if settings.get('mail_url') else None
-        return build_report(anchor, mode, only_tracked, events, categories, rules, metadata, frozen, syncs, key)
+        return build_report(anchor, mode, only_tracked, events, categories, rules, metadata, frozen, syncs, key,
+                            vacation=vacation)
 
     def audit_log(self, limit: int = 300) -> list[dict]:
         with self._connect() as con:

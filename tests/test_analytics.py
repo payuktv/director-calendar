@@ -85,6 +85,77 @@ def test_intervals_are_clipped_at_midnight_and_month_end_without_duplicate_count
     assert october.events[0].duration_delta == november.events[0].duration_delta == 0
 
 
+def test_vacation_excludes_frozen_plan_and_keeps_actual_work_and_source_records(store, tmp_path):
+    vacation = '2026-10-20'
+    planned(store, status='done')
+    on_leave = planned(store, day=vacation, status='done')
+    pending = planned(store, day=vacation, start='12:00:00', end='13:00:00')
+    store.freeze_day(DAY)
+    store.freeze_day(vacation)
+    planned(store, start='11:00:00', end='12:00:00', status='done')  # After fixation.
+    store.set_vacation(vacation, vacation)
+
+    report = store.analytics_report(DAY)
+    assert report.vacation_dates == {date.fromisoformat(vacation)}
+    assert report.frozen_days == 1
+    assert report.totals.planned == report.totals.done == 1
+    assert report.totals.completion_percent == 100
+    assert report.totals.actual_seconds == 3 * 3600
+    assert report.totals.vacation_actual_seconds == 3600
+    assert report.totals.unplanned_percent == 50
+    assert report.totals.comparable == 1
+    assert report.categories == (('Работа', 60, 180),)
+    rows = {row.event.id: row for row in report.events}
+    assert rows[on_leave].vacation and rows[on_leave].actual_seconds == 3600
+    assert rows[on_leave].planned_seconds == rows[pending].planned_seconds == 0
+    assert not rows[on_leave].in_comparison
+    assert store.get_event(pending).baseline_start == vacation + 'T12:00:00'
+
+    out = tmp_path / 'vacation.csv'
+    export_report(report, out)
+    with out.open(encoding='utf-8-sig') as stream:
+        csv_rows = list(csv.DictReader(stream, delimiter=';'))
+    assert csv_rows[0]['Дней отпуска'] == csv_rows[2]['Дней отпуска'] == '1'
+    assert csv_rows[2]['Факт в отпуске, мин'] == '60,00'
+
+    store.set_vacation(vacation, vacation, active=False)
+    restored = store.analytics_report(DAY)
+    assert restored.totals.planned == 3 and restored.frozen_days == 2
+    assert restored.totals.actual_seconds == report.totals.actual_seconds
+
+
+@pytest.mark.parametrize('vacation, expected_hours, expected_tasks', [
+    ('2026-10-31', (0, 1), (0, 0)),
+    ('2026-11-01', (1, 0), (1, 0)),
+])
+def test_vacation_clips_cross_midnight_plan_and_excludes_comparison_across_periods(
+        store, vacation, expected_hours, expected_tasks):
+    eid = store.create_event('Ночная работа', 'Работа', '2026-10-31T23:00:00', '2026-11-01T01:00:00',
+                             actual_start='2026-10-31T23:30:00', actual_end='2026-11-01T01:30:00', status='done')
+    store.freeze_day('2026-10-31')
+    store.set_vacation(vacation, vacation)
+
+    october, november = (store.analytics_report(day, 'month') for day in ('2026-10-31', '2026-11-01'))
+    assert tuple(report.totals.planned_seconds / 3600 for report in (october, november)) == expected_hours
+    assert tuple(report.totals.planned for report in (october, november)) == expected_tasks
+    assert (october.totals.actual_seconds, november.totals.actual_seconds) == (1800, 5400)
+    assert october.events[0].event.id == november.events[0].event.id == eid
+    assert october.events[0].duration_delta is november.events[0].duration_delta is None
+    assert october.totals.comparable == november.totals.comparable == 0
+
+
+def test_vacation_deviation_respects_exclusive_end_and_rescheduled_actual(store):
+    eve, vacation, after = '2026-10-31', '2026-11-01', '2026-11-02'
+    midnight = store.create_event('До полуночи', 'Работа', eve+'T22:00:00', vacation+'T00:00:00', status='done')
+    moved = store.create_event('Перенос', 'Работа', after+'T09:00:00', after+'T10:00:00',
+                               actual_start=vacation+'T09:00:00', actual_end=vacation+'T10:00:00', status='done')
+    store.freeze_day(eve)
+    store.freeze_day(after)
+    store.set_vacation(vacation, vacation)
+    assert deviations(store.get_event(midnight), vacation=[vacation]) == (0, 0)
+    assert deviations(store.get_event(moved), vacation=[vacation]) == (None, None)
+
+
 def test_moved_import_keeps_plan_origin_outside_period(store):
     eid = seed_event(store, 'Перенос', 'Работа', '2026-10-16T09:00:00', '2026-10-16T10:00:00')
     store.freeze_day('2026-10-16')

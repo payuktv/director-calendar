@@ -6,6 +6,7 @@ import sqlite3
 
 import pytest
 
+from director_control.database_guard import SCHEMA_VERSION
 from director_control.storage import Store
 from tests.test_mail_only import imported_snapshot
 
@@ -204,7 +205,7 @@ def test_v2_migration_keeps_data_links_indexes_sequence_and_a_restorable_backup(
         assert list(con.execute('SELECT * FROM calendar_events')) == meta
         assert list(con.execute('SELECT * FROM audit')) == audit
         assert con.execute('PRAGMA foreign_key_check').fetchall() == []
-        assert con.execute('PRAGMA user_version').fetchone()[0] == 4
+        assert con.execute('PRAGMA user_version').fetchone()[0] == SCHEMA_VERSION
         assert con.execute("SELECT 1 FROM sqlite_master WHERE name='custom_status_index'").fetchone()
         assert not next(r[3] for r in con.execute('PRAGMA table_info(events)') if r[1] == 'current_start')
     assert store.get_setting('ui_theme') == 'dark' and store.is_frozen(DAY)
