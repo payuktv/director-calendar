@@ -256,6 +256,9 @@ class HitCanvas(QWidget):
                 detail = escape(f"{hit.title}\n{times}\n{category_label(hit.category)} · {tr(STATUSES[hit.status])}\n{source}").replace("\n", "<br>")
                 QToolTip.showText(event.globalPos(), "<p>" + detail + "</p>", self)
                 return True
+            if self.context_day(self.context_position(event.pos())) in self.board.vacation_days:
+                QToolTip.showText(event.globalPos(), tr("Отпуск · план не учитывается"), self)
+                return True
             QToolTip.hideText()
         return super().event(event)
 
@@ -327,8 +330,8 @@ class TimeGrid(HitCanvas):
                 p.fillRect(QRectF(x, 0, width, self.height()), theme_color("today"))
             elif day.weekday() >= 5:
                 p.fillRect(QRectF(x, 0, width, self.height()), theme_color("weekend"))
-            if day in self.board.frozen_days:
-                p.fillRect(QRectF(x, 0, width, self.height()), theme_color("frozen_day"))
+            if (background := self.board.day_background(day)) is not None:
+                p.fillRect(QRectF(x, 0, width, self.height()), background)
             p.setPen(QPen(theme_color("grid"), 1))
             p.drawLine(QPoint(int(x), 0), QPoint(int(x), self.height()))
         for hour in range(24):
@@ -396,8 +399,8 @@ class DayHeader(HitCanvas):
         p.translate(-self.board.scroll.horizontalScrollBar().value(), 0)
         self.hits = []
         for day, x, width in self.board.time_columns():
-            if day in self.board.frozen_days:
-                p.fillRect(QRectF(x, 0, width, self.height()), theme_color("frozen_day"))
+            if (background := self.board.day_background(day)) is not None:
+                p.fillRect(QRectF(x, 0, width, self.height()), background)
             text(p, QRectF(x + 12, 7, width - 16, 17), tr(WEEKDAYS[day.weekday()]), 10, theme_color("calendar_muted"), QFont.Weight.DemiBold)
             if day == self.board.today():
                 p.setPen(Qt.PenStyle.NoPen)
@@ -408,6 +411,8 @@ class DayHeader(HitCanvas):
                 p.drawText(QRectF(x + 9, 27, 27, 27), Qt.AlignmentFlag.AlignCenter, str(day.day))
             else:
                 text(p, QRectF(x + 12, 28, width - 20, 25), str(day.day), 17, theme_color("calendar_text"), QFont.Weight.DemiBold)
+            if day in self.board.vacation_days:
+                text(p, QRectF(x + 40, 28, width - 46, 25), tr("Отпуск"), 10, theme_color("vacation_text"), QFont.Weight.DemiBold)
             for row, item in enumerate(self.board.all_day.get(day, [])[:2]):
                 self.draw_chip(p, QRectF(x + 5, 63 + row * 25, width - 10, 22), item, compact=True)
             if len(self.board.all_day.get(day, [])) > 2:
@@ -464,8 +469,8 @@ class MonthGrid(HitCanvas):
                 p.fillRect(QRectF(x, y, width, height), theme_color("month_focus"))
             elif day.month != self.board.focus.month:
                 p.fillRect(QRectF(x, y, width, height), theme_color("outside_month"))
-            if day in self.board.frozen_days:
-                p.fillRect(QRectF(x, y, width, height), theme_color("frozen_day"))
+            if (background := self.board.day_background(day)) is not None:
+                p.fillRect(QRectF(x, y, width, height), background)
             if day == self.board.focus:
                 p.setPen(QPen(theme_color("focus_border"), 2))
                 p.setBrush(Qt.BrushStyle.NoBrush)
@@ -483,10 +488,14 @@ class MonthGrid(HitCanvas):
             else:
                 text(p, QRectF(x + 12, y + 5, width - 16, 24), str(day.day), 12,
                      theme_color("calendar_muted") if day.month != self.board.focus.month else theme_color("calendar_text"), QFont.Weight.DemiBold)
+            vacation = day in self.board.vacation_days
+            if vacation:
+                text(p, QRectF(x + 35, y + 5, width - 41, 24), tr("Отпуск"), 10, theme_color("vacation_text"), QFont.Weight.DemiBold)
             items = list(self.board.all_day.get(day, [])) + [b.event for b in self.board.timed.get(day, [])]
             if height < 58:
                 if items:
-                    rect = QRectF(x + 34, y + 7, width - 38, 20)
+                    rect = (QRectF(x + 12, y + 23, width - 18, min(height - 23, 18)) if vacation else
+                            QRectF(x + 34, y + 7, width - 38, 20))
                     text(p, rect, f"+{len(items)}", 10, theme_color("calendar_muted"))
                     self.more.append((rect, day))
                 continue
@@ -542,7 +551,8 @@ class CalendarBoard(QWidget):
         self.timed, self.all_day = {}, {}
         self.metadata = {}
         self.frozen_days = frozenset()
-        localized(self, toolTip="Лавандовый фон дня означает, что исходный план зафиксирован")
+        self.vacation_days = frozenset()
+        localized(self, toolTip="Лавандовый фон означает зафиксированный план, голубой — отпуск")
         self.stack = QStackedWidget()
         timeline = QWidget()
         layout = QVBoxLayout(timeline)
@@ -585,6 +595,13 @@ class CalendarBoard(QWidget):
     def today(self):
         return self.now().date()
 
+    def day_background(self, day):
+        if day in self.vacation_days:
+            return theme_color("vacation_day")
+        if day in self.frozen_days:
+            return theme_color("frozen_day")
+        return None
+
     def time_columns(self):
         """Shared geometry for the timeline, its header and pointer hit testing."""
         weights = [1.5 if self.mode == "week" and day == self.focus else 1 for day in self.days]
@@ -619,10 +636,12 @@ class CalendarBoard(QWidget):
         info = self.metadata.get(event.id, {})
         return bool(info.get("baseline_all_day" if self.layer == "baseline" else "all_day"))
 
-    def set_data(self, focus, mode, layer, events, metadata, selected_id=None, zone="Europe/Moscow", *, frozen_days=()):
+    def set_data(self, focus, mode, layer, events, metadata, selected_id=None, zone="Europe/Moscow", *,
+                 frozen_days=(), vacation_days=()):
         self.focus, self.mode, self.layer, self.zone, self.selected_id = focus, mode, layer, zone, selected_id
         self.metadata = metadata
         self.frozen_days = frozenset(frozen_days)
+        self.vacation_days = frozenset(vacation_days)
         self.clicked_day = None
         self.days = period_days(focus, mode)
         self.timed, self.all_day = split_blocks(events, self.days, layer, metadata)

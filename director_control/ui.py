@@ -19,6 +19,7 @@ from .storage import Event, STATUSES, Store, category_label, default_data_dir
 from .source_state import source_state
 from .mail_ui import MailPanel
 from .mail_review_ui import MailReviewDialog
+from .vacation_ui import VacationDialog
 
 
 from .theme import apply_theme, current_theme, color as theme_color, icon
@@ -444,6 +445,7 @@ class MainWindow(QMainWindow):
         period.addWidget(segments)
         v.addLayout(period)
         toolbar = QHBoxLayout()
+        toolbar.setSpacing(4)
         for label, offset in (("‹", -1), ("›", 1)):
             button = self.button(label, lambda checked=False, offset=offset: self.shift_period(offset))
             button.setObjectName("Arrow")
@@ -462,6 +464,8 @@ class MainWindow(QMainWindow):
         self.layer.currentIndexChanged.connect(self.reload)
         toolbar.addWidget(self.layer)
         toolbar.addStretch()
+        self.vacation_button = self.button("Отпуск", self.edit_vacation)
+        toolbar.addWidget(self.vacation_button)
         self.freeze_button = self.button("Зафиксировать план", self.freeze)
         toolbar.addWidget(self.freeze_button)
         toolbar.addWidget(self.button("CSV", self.export))
@@ -469,6 +473,9 @@ class MainWindow(QMainWindow):
         self.freeze_info = plain_label("", "Muted")
         self.freeze_info.setWordWrap(True)
         v.addWidget(self.freeze_info)
+        self.vacation_info = text_label("Отпуск · план не учитывается", "VacationStatus")
+        self.vacation_info.hide()
+        v.addWidget(self.vacation_info)
         body = QHBoxLayout()
         body.setSpacing(15)
         surface = QFrame()
@@ -681,7 +688,7 @@ class MainWindow(QMainWindow):
         self.mail_panel = MailPanel(self.store, self.selected_sync_day)
         self.mail_panel.changed.connect(self.reload)
         self.mail_panel.message.connect(lambda: self._show_panel_notice(self.mail_panel.status))
-        self.mail_panel.busy_changed.connect(lambda busy: self.freeze_button.setEnabled(not busy))
+        self.mail_panel.busy_changed.connect(self._update_freeze_button)
         self.mail_panel.busy_changed.connect(lambda busy: self.mail_refresh.setEnabled(not busy))
         options = localized(QGroupBox(), title="Контроль времени")
         options.setProperty("settingsSection", True)
@@ -811,20 +818,27 @@ class MainWindow(QMainWindow):
         focus = date.fromisoformat(day)
         source_info = self.store.calendar_info()
         summary = self.store.day_summary(day)
+        vacation = summary['vacation']
         for key in ("planned", "done", "pending", "unplanned"):
-            self.cards[key].set_value(str(summary[key]))
+            self.cards[key].set_value("—" if vacation else str(summary[key]))
         self.cards["rate"].set_value("—" if summary["percent"] is None else f"{summary['percent']:.0f}%")
         self.cards["unplanned"].setToolTip(
             tr("Подтверждённо вне плана. Без фиксации плана: ") + str(summary["unfixed"])
             + tr(". Переносы исходного плана остаются плановыми."))
-        coverage = self.store.coverage_for_day(day)
-        self.cards["gaps"].set_value(str(len(coverage["gaps"])))
-        message = tr("Исходный план зафиксирован") if self.store.is_frozen(day) else tr("Исходный план на выбранный день ещё не зафиксирован")
-        if coverage["gaps"]:
-            message += tr("  ·  Окна: ") + ", ".join(f"{start}–{end}" for start, end in coverage["gaps"])
-        if coverage["overlaps"]:
-            message += tr("  ·  Пересечений: {0}").format(coverage['overlaps'])
-        self.freeze_info.setText(message)
+        self.freeze_info.setVisible(not vacation)
+        self.vacation_info.setVisible(vacation)
+        self.freeze_button.setEnabled(not self.mail_panel.busy and not vacation)
+        if vacation:
+            self.cards["gaps"].set_value("—")
+        else:
+            coverage = self.store.coverage_for_day(day)
+            self.cards["gaps"].set_value(str(len(coverage["gaps"])))
+            message = tr("Исходный план зафиксирован") if self.store.is_frozen(day) else tr("Исходный план на выбранный день ещё не зафиксирован")
+            if coverage["gaps"]:
+                message += tr("  ·  Окна: ") + ", ".join(f"{start}–{end}" for start, end in coverage["gaps"])
+            if coverage["overlaps"]:
+                message += tr("  ·  Пересечений: {0}").format(coverage['overlaps'])
+            self.freeze_info.setText(message)
         days = period_days(focus, self.mode)
         if self.mode == "month":
             title = f"{tr(MONTHS[focus.month - 1]).capitalize()} {focus.year}"
@@ -839,6 +853,7 @@ class MainWindow(QMainWindow):
         self.mini.setSelectedDate(self.date_input.date())
         lower = days[0].isoformat() + "T00:00:00"
         upper = (days[-1] + timedelta(days=1)).isoformat() + "T00:00:00"
+        vacation_days = self.store.vacation_days_between(lower[:10], upper[:10])
         query = self.search.text().strip().casefold()
         events = []
         for event in self.store.events_between(lower, upper):
@@ -853,13 +868,28 @@ class MainWindow(QMainWindow):
         self.calendar.set_data(focus, self.mode if self.mode != "agenda" else "day", self.layer.currentData(),
                                events, source_info, self._selected_id, self.store.get_setting("mail_timezone", "Europe/Moscow"),
                                frozen_days={date.fromisoformat(value) for value in
-                                            self.store.frozen_days_between(lower[:10], upper[:10])})
+                                            self.store.frozen_days_between(lower[:10], upper[:10])},
+                               vacation_days={date.fromisoformat(value) for value in vacation_days})
         self.calendar_stack.setCurrentIndex(1 if self.mode == "agenda" else 0)
         selected = self.store.get_event(self._selected_id) if self._selected_id is not None else None
         self.inspector.set_event(selected, source_info.get(self._selected_id))
         day_start = datetime.combine(focus, time.min)
         day_end = day_start + timedelta(days=1)
         table_events = events_in_layer(events, self.layer.currentData(), day_start, day_end)
+        # A moved event can appear on a different day from either comparison interval.
+        comparisons = [event for event in table_events if event.status == 'done' and
+                       event.baseline_start and event.actual_start]
+        compared_vacation = sorted(vacation_days)
+        if comparisons:
+            first = min(min(event.baseline_start, event.actual_start)[:10] for event in comparisons)
+            last = max(max(event.baseline_end, event.actual_end)[:10] for event in comparisons)
+            if first < lower[:10] or last >= upper[:10]:
+                last_date = date.fromisoformat(last)
+                end_date = last_date + timedelta(days=1) if last_date < date.max else last_date
+                extra_vacation = self.store.vacation_days_between(first, end_date.isoformat())
+                if last_date == date.max and self.store.is_vacation(last):
+                    extra_vacation.add(last)
+                compared_vacation = sorted(vacation_days | extra_vacation)
         self.table.blockSignals(True)
         self.table.setRowCount(len(table_events))
         self.row_ids = []
@@ -868,7 +898,7 @@ class MainWindow(QMainWindow):
         for row, ev in enumerate(table_events):
             self.row_ids.append(ev.id)
             event_tolerance = rules.get(ev.id, {}).get('tolerance_minutes', tolerance)
-            start_delta, duration_delta = deviations(ev)
+            start_delta, duration_delta = deviations(ev, vacation=compared_vacation)
             deviates = bool(start_delta is not None and not source_info.get(ev.id, {}).get('baseline_all_day') and
                             (abs(start_delta) > event_tolerance or abs(duration_delta) > event_tolerance))
             status_label = tr(STATUSES[ev.status]) + (tr(" · отклонение") if ev.status == "done" and deviates else "")
@@ -951,11 +981,23 @@ class MainWindow(QMainWindow):
                     self.set_date(span[0].date())
             self.reload()
 
+    def _update_freeze_button(self, busy):
+        self.freeze_button.setEnabled(not busy and not self.store.is_vacation(self.selected_day()))
+
+    def edit_vacation(self):
+        dialog = VacationDialog(self.store, self.date_input.date(), self)
+        if dialog.exec() == QDialog.DialogCode.Accepted:
+            self.reload()
+        dialog.deleteLater()
+
     def freeze(self):
         if self.mail_panel.busy:
             QMessageBox.information(self, tr('Обновление календаря'), tr('Дождись завершения обновления Mail.ru перед фиксацией плана.'))
             return
         day = self.selected_day()
+        if self.store.is_vacation(day):
+            QMessageBox.information(self, tr("Отпуск"), tr("На этот день отмечен отпуск. Сними отметку, чтобы зафиксировать план."))
+            return
         coverage = self.store.coverage_for_day(day)
         warning = tr("Зафиксировать исходное расписание на {0}? Отменить фиксацию нельзя.").format(day)
         sync_warning = self.mail_panel.freeze_warning(day)

@@ -48,6 +48,11 @@ def _timestamp(value, *, local=False):
     return stamp
 
 
+def _day(value):
+    validate_text(value, maximum=10)
+    _require(date.fromisoformat(value).isoformat() == value)
+
+
 def _interval(start, end):
     if start is None and end is None:
         return
@@ -144,9 +149,11 @@ def validate_records(con, tables, budget):
             if 'revision' in row:
                 _integer(row['revision'])
         for row in _rows(con, 'day_freezes', budget):
-            validate_text(row['day'], maximum=10)
-            _require(date.fromisoformat(row['day']).isoformat() == row['day'])
+            _day(row['day'])
             _timestamp(row['frozen_at'])
+        if 'day_vacations' in tables:
+            for row in _rows(con, 'day_vacations', budget):
+                _day(row['day'])
         for row in _rows(con, 'audit', budget):
             _integer(row['id'], 1)
             # Deleted events deliberately keep their history; this is not an FK.

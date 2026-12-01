@@ -150,7 +150,10 @@ class DailyBars(QWidget):
         if day:
             m = self.report.daily[day]
             self.setCursor(Qt.CursorShape.PointingHandCursor)
-            self.setToolTip(tr("{0:%d.%m.%Y}\nПлан: {1}\nФакт: {2}\nВне плана: {3}\nНажми, чтобы открыть события дня").format(day, duration(m.planned_seconds), duration(m.actual_seconds), duration(m.unplanned_seconds)))
+            if day in self.report.vacation_dates:
+                self.setToolTip(f'{day:%d.%m.%Y} · {tr("Отпуск")}\n' + tr('Факт в отпуске: {0}').format(duration(m.actual_seconds)))
+            else:
+                self.setToolTip(tr("{0:%d.%m.%Y}\nПлан: {1}\nФакт: {2}\nВне плана: {3}\nНажми, чтобы открыть события дня").format(day, duration(m.planned_seconds), duration(m.actual_seconds), duration(m.unplanned_seconds)))
         else:
             self.unsetCursor()
             self.setToolTip('')
@@ -253,7 +256,7 @@ class AnalyticsPage(QScrollArea):
         self.rules_button.setCheckable(True)
         scope.addWidget(self.rules_button)
         layout.addLayout(scope)
-        self.rules = text_label('Исполнение: выполненные события / исходный зафиксированный план; проценты дней не усредняются. '
+        rules = Message('Исполнение: выполненные события / исходный зафиксированный план; проценты дней не усредняются. '
             'Время: только заполненный факт со статусом «Выполнено» или «Частично», обрезанный границами периода. '
             'При выборе «Выполнено» пустой факт заполняется текущим временем события; его можно исправить. '
             '«Частично» без факта ожидает заполнения. '
@@ -266,7 +269,11 @@ class AnalyticsPage(QScrollArea):
             'по событиям с началом факта в периоде. Точный допуск включён в норму. '
             'Задачи исходного плана относятся к дате его начала; отсутствие факта — к исходной, иначе текущей дате. '
             'События на весь день не создают 24 часа и не требуют времени. '
-            'Для зафиксированных событий контроль, категория плана и допуск берутся на момент фиксации.', 'Muted')
+            'Для зафиксированных событий контроль, категория плана и допуск берутся на момент фиксации.')
+        vacation_rules = Message(
+            'В отпуске учитывается фактическое время. Отпуск исключён из расчёта исполнения плана и доли внеплановой работы. '
+            'Отклонения не считаются для событий, у которых плановый или фактический интервал пересекает отпуск.')
+        self.rules = text_label(Message('{0}\n\n{1}', rules, vacation_rules), 'Muted')
         self.rules.setWordWrap(True)
         self.rules.hide()
         self.rules_button.toggled.connect(self.rules.setVisible)
@@ -422,14 +429,21 @@ class AnalyticsPage(QScrollArea):
         self.export_button.setEnabled(True)
         r, m = self.report, self.report.totals
         self.cards['completion'].set_values(percent(m.completion_percent), tr("{0} из {1} событий\nЧастично: {2} · перенесено: {3}").format(m.done, m.planned, m.partial, m.moved))
-        self.cards['unplanned'].set_values(percent(m.unplanned_percent, bool(m.unknown_seconds)), tr("{0} из {1} факта\nДоля по времени").format(duration(m.unplanned_seconds), duration(m.actual_seconds)))
+        unplanned_description = (tr("{0} из {1} факта вне отпуска\nДоля по времени") if m.vacation_actual_seconds
+                                 else tr("{0} из {1} факта\nДоля по времени"))
+        self.cards['unplanned'].set_values(percent(m.unplanned_percent, bool(m.unknown_seconds)),
+                                           unplanned_description.format(duration(m.unplanned_seconds), duration(m.working_actual_seconds)))
         self.cards['missing'].set_values(str(m.missing_time), tr('Частично и ранее выполненные без факта\nНажми для заполнения'))
         self.cards['cancelled'].set_values(str(m.cancelled_total), tr("Из исходного плана: {0}\nНажми, чтобы открыть события").format(m.cancelled))
         self.cards['failed'].set_values(str(m.failed_total), tr("Ассистент: {0} · директор: {1}\nИз исходного плана: {2}").format(m.failed_assistant_total, m.failed_director_total, m.failed))
         self.cards['actual'].set_values(duration(m.actual_seconds), tr("Исходный план: {0}\nТолько выполнено и частично").format(duration(m.planned_seconds)))
         for key, value, outside in (('start', m.mean_start_minutes, m.start_outside), ('duration', m.mean_duration_minutes, m.duration_outside)):
             self.cards[key].set_values('—' if value is None else numeric(value) + tr(' мин'), tr("Сравнимых событий: {0}\nВне допуска: {1}").format(m.comparable, outside))
-        parts = [tr("План зафиксирован: {0} из {1} дней").format(r.frozen_days, len(r.daily))]
+        parts = [tr("План зафиксирован: {0} из {1} дней").format(r.frozen_days, len(r.daily) - len(r.vacation_dates))]
+        if r.vacation_dates:
+            parts.append(tr('Дней отпуска: {0}').format(len(r.vacation_dates)))
+        if m.vacation_actual_seconds:
+            parts.append(tr('Факт в отпуске: {0}').format(duration(m.vacation_actual_seconds)))
         if r.loaded_days is not None:
             parts.append(tr("Полная загрузка Mail.ru: {0} из {1} дней").format(r.loaded_days, len(r.daily)))
         if m.unknown_seconds:
@@ -442,8 +456,11 @@ class AnalyticsPage(QScrollArea):
         self.daily_bars.set_report(r)
         self.day_table.setRowCount(len(r.daily))
         for row, (day, metrics) in enumerate(r.daily.items()):
-            values = (day.strftime('%d.%m'), str(metrics.planned), str(metrics.done), percent(metrics.completion_percent),
-                      numeric(metrics.planned_seconds / 3600), numeric(metrics.actual_seconds / 3600),
+            vacation = day in r.vacation_dates
+            caption = day.strftime('%d.%m') + ('\n' + tr('Отпуск') if vacation else '')
+            values = (caption, '—' if vacation else str(metrics.planned), '—' if vacation else str(metrics.done),
+                      percent(metrics.completion_percent), '—' if vacation else numeric(metrics.planned_seconds / 3600),
+                      numeric(metrics.actual_seconds / 3600),
                       percent(metrics.unplanned_percent, bool(metrics.unknown_seconds)),
                       str(metrics.cancelled_total), str(metrics.failed_total))
             for col, value in enumerate(values):
@@ -495,7 +512,7 @@ class AnalyticsPage(QScrollArea):
         for row in self.report.events:
             if kind == 'missing' and not row.missing_time:
                 continue
-            if kind in {'unplanned', 'unfixed'} and (row.origin != kind or not row.actual_seconds):
+            if kind in {'unplanned', 'unfixed'} and (row.origin != kind or row.actual_seconds <= row.vacation_actual_seconds):
                 continue
             if kind == 'deviation' and not (row.in_comparison and row.outside_tolerance):
                 continue
@@ -515,8 +532,11 @@ class AnalyticsPage(QScrollArea):
             self.event_rows.append(row)
         self.event_table.setRowCount(len(self.event_rows))
         self.reset_day.setVisible(self.day_filter is not None)
-        self.events_note.setText((f'{self.day_filter:%d.%m.%Y} · ' if self.day_filter else '') +
-                                tr("Событий: {0}. Двойной щелчок или Enter — открыть карточку").format(len(self.event_rows)))
+        context = [f'{self.day_filter:%d.%m.%Y}'] if self.day_filter else []
+        if self.day_filter in self.report.vacation_dates:
+            context.append(tr('Отпуск'))
+        context.append(tr("Событий: {0}. Двойной щелчок или Enter — открыть карточку").format(len(self.event_rows)))
+        self.events_note.setText(' · '.join(context))
         origins = {'planned': tr('По исходному плану'), 'unplanned': tr('Вне плана'), 'unfixed': tr('План не зафиксирован')}
         for i, row in enumerate(self.event_rows):
             e = row.event
@@ -535,6 +555,7 @@ class AnalyticsPage(QScrollArea):
                 tr('Δ начала: плюс — позже, минус — раньше. Δ длительности: плюс — дольше, минус — короче.'),
                 tr('Средние отклонения: ') + (tr('участвует') if row.in_comparison else tr('не участвует (нет сравнения или начало факта вне периода)')),
                 tr('Минуты в таблице ограничены периодом; отклонения рассчитаны по полным интервалам.'),
+                tr('Отпуск исключён из плана и сравнения. Фактическое время сохранено.') if row.vacation else '',
                 row.source_warning, e.note) if line)
             for col, value in enumerate(values):
                 item = QTableWidgetItem(value)

@@ -1,6 +1,45 @@
 """English interface strings keyed by their Russian originals."""
 
 MESSAGES = {
+    "Отпуск": "Vacation",
+    "Дней отпуска: {0}": "Vacation days: {0}",
+    "Факт в отпуске: {0}": "Time worked during vacation: {0}",
+    "Дней отпуска": "Vacation days",
+    "Факт в отпуске, мин": "Time worked during vacation, min",
+    (
+        "В отпуске учитывается фактическое время. Отпуск исключён из расчёта исполнения плана и доли внеплановой работы. "
+        "Отклонения не считаются для событий, у которых плановый или фактический интервал пересекает отпуск."
+    ): (
+        "Time worked during vacation is included in actual time. Vacation is excluded from plan completion and the "
+        "share of unplanned work. Deviations are omitted for events whose planned or actual interval overlaps vacation."
+    ),
+    "Отпуск исключён из плана и сравнения. Фактическое время сохранено.": (
+        "Vacation is excluded from plan and deviation measures. Time worked is retained."
+    ),
+    "{0} из {1} факта вне отпуска\nДоля по времени": "{0} of {1} worked outside vacation\nShare of time",
+    "Отпуск отмечен": "Vacation marked",
+    "Отметка об отпуске снята": "Vacation removed",
+    "Первый день периода": "First day of period",
+    "Последний день периода": "Last day of period",
+    "Изменено дней": "Days changed",
+    "Укажи корректные даты отпуска.": "Enter valid vacation dates.",
+    "Последний день отпуска не может быть раньше первого.": "The last day of vacation cannot be before the first.",
+    "За один раз можно изменить отметку об отпуске не более чем для {0} дней.": (
+        "You can change the vacation marker for up to {0} days at a time."
+    ),
+    "На этот день отмечен отпуск. Сними отметку, чтобы зафиксировать план.": (
+        "This day is marked as vacation. Remove the marker to fix the plan."
+    ),
+    "Отпуск на выбранные даты": "Vacation dates",
+    "Даты включительно. План на эти дни исключается из расчётов. События и факт сохраняются.": (
+        "Both dates are included. The plan for those days is excluded from calculations. Events and actual time are kept."
+    ),
+    "Снять отметку об отпуске": "Remove vacation",
+    "Отметить отпуск": "Mark vacation",
+    "Отпуск · план не учитывается": "Vacation · plan excluded",
+    "Лавандовый фон означает зафиксированный план, голубой — отпуск": (
+        "Lavender indicates a fixed plan and blue indicates vacation."
+    ),
     "Приложение": "Application",
     "План и категории": "Plan and categories",
     "Путь к журналу": "Log file path",

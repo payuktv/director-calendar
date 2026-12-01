@@ -23,7 +23,7 @@ def test_daily_copies_are_verified_rotated_and_do_not_remove_manual_files(tmp_pa
     unrelated.write_text('do not delete')
     now = datetime(2026, 10, 26, 10)
     first = backups.scheduled_backup(store, now)
-    assert backups.validate_database(first) == 4
+    assert backups.validate_database(first) == backups.SCHEMA_VERSION
     assert backups.scheduled_backup(store, now+timedelta(hours=1)) is None
     second = backups.scheduled_backup(store, now+timedelta(days=1))
     third = backups.scheduled_backup(store, now+timedelta(days=2))
@@ -87,7 +87,7 @@ def test_restore_old_v2_copy_upgrades_staging_before_replacing_live_data(tmp_pat
     assert backups.validate_database(source) == 2
     backups.restore_backup(store, source)
     restored = Store(store.path)
-    assert backups.validate_database(store.path) == 4
+    assert backups.validate_database(store.path) == backups.SCHEMA_VERSION
     assert restored.get_event(1).title == 'Реальная запись'
     assert restored.get_event(1).baseline_start
     assert restored.baseline_rules()[1]['track'] == 1

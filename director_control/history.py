@@ -19,6 +19,8 @@ ACTION_LABELS = {
     'Нет в ответе Mail.ru': 'Нужна проверка в Mail.ru',
     'Отменённое событие отсутствует в Mail.ru': 'Отмена согласована с источником',
     'Фиксация плана': 'Зафиксирован исходный план',
+    'Отпуск отмечен': 'Отпуск отмечен',
+    'Отметка об отпуске снята': 'Отметка об отпуске снята',
     'Создание категории': 'Добавлена категория',
     'Контроль категории': 'Изменён контроль категории',
     'Настройка контроля времени': 'Изменён допуск времени',
@@ -34,6 +36,7 @@ FIELD_LABELS = {
     'baseline_start': 'Начало исходного плана', 'baseline_end': 'Окончание исходного плана',
     'actual_start': 'Фактическое начало', 'actual_end': 'Фактическое окончание',
     'start': 'Начало расписания', 'end': 'Окончание расписания', 'day': 'Дата плана',
+    'vacation_start': 'Первый день периода', 'vacation_end': 'Последний день периода', 'vacation_days': 'Изменено дней',
     'source': 'Источник', 'missing': 'Отсутствует в ответе Mail.ru', 'cancelled': 'Отменено в Mail.ru',
     'all_day': 'Событие на весь день', 'baseline_all_day': 'Исходный план на весь день',
     'backup_auto': 'Ежедневные резервные копии', 'backup_folder': 'Папка резервных копий',
@@ -76,7 +79,8 @@ def _value(field, value):
         return tr('включено') if value in (True, 1, '1') else tr('выключено')
     if field == 'backup_folder' and not value:
         return tr('папка по умолчанию')
-    if field in {'current_start', 'current_end', 'baseline_start', 'baseline_end', 'actual_start', 'actual_end', 'start', 'end', 'day'}:
+    if field in {'current_start', 'current_end', 'baseline_start', 'baseline_end', 'actual_start', 'actual_end',
+                 'start', 'end', 'day', 'vacation_start', 'vacation_end'}:
         return display_time(value)
     if field == 'tolerance_minutes':
         return str(value) + tr(' мин')
@@ -150,7 +154,8 @@ def matches(title, action, raw, changed_at, query):
 def history_title(title, action):
     if action in ('Контроль категории', 'Создание категории'):
         return category_label(title)
-    if action in ('Настройки копирования', 'Восстановление из копии', 'Настройка контроля времени', 'Очистка старых примеров'):
+    if action in ('Настройки копирования', 'Восстановление из копии', 'Настройка контроля времени',
+                  'Очистка старых примеров', 'Отпуск отмечен', 'Отметка об отпуске снята'):
         return tr(title)
     return title
 

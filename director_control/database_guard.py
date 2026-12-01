@@ -12,6 +12,7 @@ from time import monotonic
 from .i18n import tr
 
 MAX_DATABASE_BYTES = 512 * 1024 * 1024
+SCHEMA_VERSION = 5
 MAX_VALUE_BYTES = 8 * 1024 * 1024
 MAX_SCHEMA_OBJECTS = 64
 VALIDATION_SECONDS = 15
@@ -91,6 +92,7 @@ TABLE_SQL = {
     "categories": "CREATE TABLE categories ( name TEXT PRIMARY KEY, color TEXT NOT NULL, track INTEGER NOT NULL DEFAULT 1 )",
     "events": "CREATE TABLE events ( id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL, category TEXT NOT NULL REFERENCES categories(name), current_start TEXT, current_end TEXT, baseline_start TEXT, baseline_end TEXT, actual_start TEXT, actual_end TEXT, status TEXT NOT NULL DEFAULT 'pending', note TEXT NOT NULL DEFAULT '', source TEXT NOT NULL DEFAULT 'manual', external_key TEXT UNIQUE, created_at TEXT NOT NULL, updated_at TEXT NOT NULL )",
     "day_freezes": "CREATE TABLE day_freezes ( day TEXT PRIMARY KEY, frozen_at TEXT NOT NULL )",
+    "day_vacations": "CREATE TABLE day_vacations (day TEXT PRIMARY KEY NOT NULL)",
     "audit": "CREATE TABLE audit ( id INTEGER PRIMARY KEY AUTOINCREMENT, event_id INTEGER, title TEXT NOT NULL, action TEXT NOT NULL, details TEXT NOT NULL, changed_at TEXT NOT NULL )",
     "settings": "CREATE TABLE settings ( key TEXT PRIMARY KEY, value TEXT NOT NULL )",
     "calendar_events": "CREATE TABLE calendar_events ( event_id INTEGER PRIMARY KEY REFERENCES events(id) ON DELETE CASCADE, calendar_key TEXT NOT NULL, uid TEXT NOT NULL, recurrence_id TEXT NOT NULL, missing INTEGER NOT NULL DEFAULT 0, cancelled INTEGER NOT NULL DEFAULT 0, all_day INTEGER NOT NULL DEFAULT 0, baseline_all_day INTEGER, local_status INTEGER NOT NULL DEFAULT 0 )",

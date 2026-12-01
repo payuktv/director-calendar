@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import csv
+from bisect import bisect_left
 from dataclasses import dataclass, fields
 from datetime import date, datetime, time, timedelta
 from pathlib import Path
@@ -34,11 +35,20 @@ def clipped_seconds(span, start: datetime, end: datetime) -> float:
     return max(0., (min(span[1], end) - max(span[0], start)).total_seconds()) if span else 0.
 
 
-def deviations(event: Event) -> tuple[float | None, float | None]:
-    """Signed minutes: actual start minus baseline, actual duration minus baseline."""
+def _touches_vacation(span, vacation):
+    if not span or not vacation:
+        return False
+    index = bisect_left(vacation, span[0].date().isoformat())
+    return index < len(vacation) and vacation[index] + 'T00:00:00' < span[1].isoformat()
+
+
+def deviations(event: Event, *, vacation=()) -> tuple[float | None, float | None]:
+    """Signed minutes against the baseline, excluding intervals touching sorted ISO vacation dates."""
     plan = interval(event.baseline_start, event.baseline_end)
     actual = interval(event.actual_start, event.actual_end)
     if not plan or not actual or event.status not in {'done', 'partial'}:
+        return None, None
+    if _touches_vacation(plan, vacation) or _touches_vacation(actual, vacation):
         return None, None
     return ((actual[0] - plan[0]).total_seconds() / 60,
             ((actual[1] - actual[0]) - (plan[1] - plan[0])).total_seconds() / 60)
@@ -69,6 +79,7 @@ class Metrics:
     abs_start_seconds: float = 0.
     abs_duration_seconds: float = 0.
     overlap_seconds: float = 0.
+    vacation_actual_seconds: float = 0.
 
     @property
     def failed(self):
@@ -84,7 +95,12 @@ class Metrics:
 
     @property
     def unplanned_percent(self):
-        return self.unplanned_seconds / self.actual_seconds * 100 if self.actual_seconds else None
+        return (self.unplanned_seconds / self.working_actual_seconds * 100
+                if self.working_actual_seconds else None)
+
+    @property
+    def working_actual_seconds(self):
+        return self.actual_seconds - self.vacation_actual_seconds
 
     @property
     def mean_start_minutes(self):
@@ -109,6 +125,8 @@ class EventMeasure:
     in_comparison: bool
     all_day: bool
     source_warning: str
+    vacation: bool = False
+    vacation_actual_seconds: float = 0.
 
     @property
     def outside_tolerance(self):
@@ -128,6 +146,7 @@ class Report:
     categories: tuple[tuple[str, float, float], ...]
     frozen_days: int
     loaded_days: int | None
+    vacation_dates: frozenset[date] = frozenset()
 
     @property
     def source_warnings(self):
@@ -144,10 +163,13 @@ def _overlap_seconds(spans):
     return max(0., total - union)
 
 
-def build_report(anchor, mode, only_tracked, events, categories, rules, metadata, frozen, syncs, calendar_key=None):
+def build_report(anchor, mode, only_tracked, events, categories, rules, metadata, frozen, syncs,
+                 calendar_key=None, *, vacation=()):
     start, end = period_bounds(anchor, mode)
-    begin, finish = datetime.combine(start, time.min), datetime.combine(end, time.min)
     daily = {start + timedelta(days=i): Metrics() for i in range((end - start).days)}
+    vacation_keys = set(vacation)
+    vacation = sorted(vacation_keys)
+    vacation_dates = frozenset(day for day in daily if day.isoformat() in vacation_keys)
     spans = {day: [] for day in daily}
     tracking = {c['name']: bool(c['track']) for c in categories}
     category_time, measures = {}, []
@@ -159,12 +181,11 @@ def build_report(anchor, mode, only_tracked, events, categories, rules, metadata
         plan = interval(event.baseline_start, event.baseline_end)
         actual = interval(event.actual_start, event.actual_end) if event.status in {'done', 'partial'} else None
         all_day = bool(meta.get('baseline_all_day') if plan else meta.get('all_day'))
-        plan_time = clipped_seconds(plan, begin, finish) if not all_day else 0.
-        fact_time = clipped_seconds(actual, begin, finish)
+        plan_time, fact_time, vacation_actual = 0., 0., 0.
         baseline_category = rule.get('category', event.category)
         origin = work_origin(event, frozen)
         # Count tasks once, by the date of the original plan. Times may span days.
-        if plan and plan[0].date() in daily:
+        if plan and plan[0].date() in daily and plan[0].date() not in vacation_dates:
             bucket = daily[plan[0].date()]
             bucket.planned += 1
             setattr(bucket, event.status, getattr(bucket, event.status) + 1)
@@ -183,7 +204,8 @@ def build_report(anchor, mode, only_tracked, events, categories, rules, metadata
                    and date.fromisoformat(missing_date) in daily)
         if missing:
             daily[date.fromisoformat(missing_date)].missing_time += 1
-        start_delta, duration_delta = (None, None) if all_day else deviations(event)
+        touches_vacation = _touches_vacation(plan, vacation) or _touches_vacation(actual, vacation)
+        start_delta, duration_delta = (None, None) if all_day or touches_vacation else deviations(event)
         comparable = bool(start_delta is not None and actual[0].date() in daily)
         tolerance = rule.get('tolerance_minutes', 10)
         if comparable:
@@ -196,10 +218,17 @@ def build_report(anchor, mode, only_tracked, events, categories, rules, metadata
         for day, bucket in daily.items():
             ds = datetime.combine(day, time.min)
             de = ds + timedelta(days=1)
-            bucket.planned_seconds += clipped_seconds(plan, ds, de) if not all_day else 0.
+            if day not in vacation_dates and not all_day:
+                planned = clipped_seconds(plan, ds, de)
+                bucket.planned_seconds += planned
+                plan_time += planned
             seconds = clipped_seconds(actual, ds, de)
             bucket.actual_seconds += seconds
-            if origin == 'unplanned':
+            fact_time += seconds
+            if day in vacation_dates:
+                bucket.vacation_actual_seconds += seconds
+                vacation_actual += seconds
+            elif origin == 'unplanned':
                 bucket.unplanned_seconds += seconds
             elif origin == 'unfixed':
                 bucket.unknown_seconds += seconds
@@ -211,7 +240,8 @@ def build_report(anchor, mode, only_tracked, events, categories, rules, metadata
             category_time.setdefault(event.category, [0., 0.])[1] += fact_time / 60
         warning = source_state(event, meta).warning
         measures.append(EventMeasure(event, origin, baseline_category, plan_time, fact_time,
-                                     start_delta, duration_delta, tolerance, missing, comparable, all_day, warning))
+                                     start_delta, duration_delta, tolerance, missing, comparable, all_day, warning,
+                                     touches_vacation, vacation_actual))
 
     for day, bucket in daily.items():
         bucket.overlap_seconds = _overlap_seconds(spans[day])
@@ -225,7 +255,7 @@ def build_report(anchor, mode, only_tracked, events, categories, rules, metadata
             loaded += bool(matches and max(matches, key=lambda s: s['id'])['status'] == 'complete')
     return Report(start, end, mode, only_tracked, totals, daily, tuple(measures),
                   tuple((name, *values) for name, values in sorted(category_time.items(), key=lambda r: -sum(r[1]))),
-                  sum(d.isoformat() in frozen for d in daily), loaded)
+                  sum(d.isoformat() in frozen for d in daily if d not in vacation_dates), loaded, vacation_dates)
 
 
 def export_report(report: Report, destination: Path | str):
@@ -239,7 +269,7 @@ def export_report(report: Report, destination: Path | str):
                tr('Среднее абсолютное отклонение начала, мин'), tr('Среднее абсолютное отклонение длительности, мин'),
                tr('Начало вне допуска'), tr('Длительность вне допуска'), tr('Повторно учтено при пересечениях, мин'),
                tr('Дней с зафиксированным планом'), tr('Дней с полной загрузкой Mail.ru'), tr('Дней в периоде'),
-               tr('Событий с предупреждением источника')]
+               tr('Событий с предупреждением источника'), tr('Дней отпуска'), tr('Факт в отпуске, мин')]
 
     def row(label, start, end, m, summary=False):
         return [label, start.isoformat(), (end - timedelta(days=1)).isoformat(),
@@ -252,7 +282,9 @@ def export_report(report: Report, destination: Path | str):
                 m.mean_start_minutes, m.mean_duration_minutes, m.start_outside, m.duration_outside,
                 m.overlap_seconds / 60, report.frozen_days if summary else None,
                 report.loaded_days if summary else None, len(report.daily) if summary else None,
-                report.source_warnings if summary else None]
+                report.source_warnings if summary else None,
+                len(report.vacation_dates) if summary else int(start in report.vacation_dates),
+                m.vacation_actual_seconds / 60]
 
     def value(v):
         return '' if v is None else decimal_text(f'{v:.2f}') if isinstance(v, float) else v
